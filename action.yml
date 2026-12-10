@@ -1,0 +1,95 @@
+name: Set up Telia AI
+description: >-
+  Installs telia-ai from a Telia AI (Nexus) deployment, signs in to the Telia AI
+  Gateway as a service through the job's OIDC token, and optionally sets up
+  coding agents to use it. No secrets.
+author: Telia AI Platform
+
+branding:
+  icon: cpu
+  color: purple
+
+inputs:
+  nexus-url:
+    description: >-
+      The Telia AI portal the service lives on, as shown in the workflow snippet
+      on the service's Connect service page, e.g. https://portal.example.com.
+    required: true
+  client-id:
+    description: >-
+      The service's client ID, from Connect service. The service needs
+      "Allow GitHub Actions to sign in" set for this repository and branch or
+      environment.
+    required: true
+  clients:
+    description: >-
+      Coding agents to point at the gateway, separated by commas or spaces:
+      claude, codex, copilot. Leave empty to only sign in.
+    required: false
+    default: ""
+
+outputs:
+  gateway-url:
+    description: The gateway the service calls.
+    value: ${{ steps.sign-in.outputs.gateway-url }}
+  token:
+    description: >-
+      A gateway access token, masked in logs. It lasts about an hour; for
+      longer jobs run `telia-ai token` for a fresh one instead.
+    value: ${{ steps.sign-in.outputs.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the job can sign in
+      shell: bash
+      run: |
+        case "$RUNNER_OS" in
+          Linux|macOS) ;;
+          *) echo "::error::setup-telia-ai runs on Linux and macOS runners." >&2; exit 1 ;;
+        esac
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::error::The job has no OIDC token. Add 'permissions: id-token: write' to the workflow or job." >&2
+          exit 1
+        fi
+
+    - name: Install telia-ai
+      shell: bash
+      env:
+        NEXUS_URL: ${{ inputs.nexus-url }}
+      run: |
+        dir="$RUNNER_TEMP/telia-ai/bin"
+        curl -fsSL "${NEXUS_URL%/}/downloads/cli/install.sh" |
+          TELIA_AI_INSTALL_DIR="$dir" TELIA_AI_NO_MODIFY_PATH=1 NEXUS_URL="$NEXUS_URL" sh
+        echo "$dir" >> "$GITHUB_PATH"
+        help=$("$dir/telia-ai" login --help 2>&1 || true)
+        if ! grep -q -- '--github' <<<"$help"; then
+          echo "::error::${NEXUS_URL} serves a telia-ai without GitHub Actions sign-in yet." >&2
+          exit 1
+        fi
+
+    - name: Sign in as the service
+      id: sign-in
+      shell: bash
+      env:
+        CLIENT_ID: ${{ inputs.client-id }}
+      run: |
+        T="$RUNNER_TEMP/telia-ai/bin/telia-ai"
+        "$T" login --github --client-id "$CLIENT_ID"
+        environment=$("$T" env)
+        gateway=$(sed -n 's/^  Gateway .*: \(https:.*\)$/\1/p' <<<"$environment" | sed -n 1p)
+        echo "gateway-url=$gateway" >> "$GITHUB_OUTPUT"
+        token=$("$T" token)
+        echo "::add-mask::$token"
+        echo "token=$token" >> "$GITHUB_OUTPUT"
+
+    - name: Set up coding agents
+      if: inputs.clients != ''
+      shell: bash
+      env:
+        CLIENTS: ${{ inputs.clients }}
+      run: |
+        T="$RUNNER_TEMP/telia-ai/bin/telia-ai"
+        for client in $(echo "$CLIENTS" | tr ',' ' '); do
+          "$T" configure "$client" --yes
+        done
